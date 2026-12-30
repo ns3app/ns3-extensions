@@ -1,0 +1,94 @@
+{
+  "name": "ns3-stream",
+  "displayName": "ns3 Stream",
+  "version": "1.3.2",
+  "description": "YouTube Music streaming provider for ns3: search, albums, artists, playlists and audio downloads.",
+  "author": "Issan Naik",
+  "permissions": {
+    "network": [
+      "music.youtube.com",
+      "www.youtube.com",
+      "youtube.com",
+      "youtubei.googleapis.com",
+      "manifest.googlevideo.com",
+      "*.googlevideo.com",
+      "*.youtube.com",
+      "*.ytimg.com",
+      "i.ytimg.com",
+      "*.googleusercontent.com"
+    ],
+    "storage": true,
+    "file": true
+  },
+  "type": [
+    "metadata_provider",
+    "download_provider"
+  ],
+  "skipMetadataEnrichment": false,
+  "skipBuiltInFallback": false,
+  "searchBehavior": {
+    "enabled": true,
+    "placeholder": "Search YouTube Music...",
+    "primary": false,
+    "thumbnailRatio": "square"
+  },
+  "urlHandler": {
+    "enabled": true,
+    "patterns": [
+      "music.youtube.com",
+      "youtube.com/watch",
+      "youtube.com/playlist",
+      "youtu.be"
+    ]
+  },
+  "qualityOptions": [
+    {
+      "id": "BEST",
+      "label": "Best Available",
+      "description": "Highest bitrate audio stream offered by the source"
+    },
+    {
+      "id": "OPUS_HIGH",
+      "label": "Opus High",
+      "description": "Opus audio in a WebM container"
+    },
+    {
+      "id": "M4A_128",
+      "label": "M4A 128kbps",
+      "description": "AAC audio in an MP4 container"
+    }
+  ],
+  "settings": [
+    {
+      "key": "region",
+      "label": "Region",
+      "type": "select",
+      "options": [
+        "IN",
+        "PK",
+        "US",
+        "GB",
+        "JP",
+        "ID",
+        "BR",
+        "DE"
+      ],
+      "default": "IN",
+      "description": "Region used for Innertube requests and regional discovery searches"
+    },
+    {
+      "key": "debug",
+      "label": "Debug Logging",
+      "type": "boolean",
+      "default": false,
+      "description": "Write detailed logs to help diagnose issues"
+    },
+    {
+      "key": "clear_cache",
+      "label": "Clear Cache",
+      "type": "button",
+      "action": "clearCache",
+      "description": "Remove cached search results and visitor data"
+    }
+  ]
+}

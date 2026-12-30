@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "extensions": [
+    {
+      "id": "ns3-amazon-music",
+      "displayName": "ns3 Amazon Music",
+      "description": "Amazon Music streaming provider for ns3: search, tracks, albums, artists, playlists, lyrics and stream URLs.",
+      "version": "1.0.0",
+      "url": "https://raw.githubusercontent.com/ns3app/ns3-extensions/main/packages/ns3-amazon-music.ns3ext",
+      "sha256": "8e7f465c1865ffe2e0b890016c77e4767d008cc070d6a31ce30ee6852aa1f40a"
+    },
+    {
+      "id": "ns3-apple-music",
+      "displayName": "ns3 Apple Music",
+      "description": "Apple Music online streaming provider for ns3: catalog search, albums, playlists, artists, charts, lyrics and Widevine DRM playback. Online streaming only; no offline downloads.",
+      "version": "1.0.0",
+      "url": "https://raw.githubusercontent.com/ns3app/ns3-extensions/main/packages/ns3-apple-music.ns3ext",
+      "sha256": "7cde438dba2c005933d15332b3a79a31f9dc119c1a2b63ea10461e6913920d6b"
+    },
+    {
+      "id": "ns3-stream",
+      "displayName": "ns3 Stream",
+      "description": "YouTube Music streaming provider for ns3: search, albums, artists, playlists and audio downloads.",
+      "version": "1.3.2",
+      "url": "https://raw.githubusercontent.com/ns3app/ns3-extensions/main/packages/ns3-stream.ns3ext",
+      "sha256": "944b61290c9d5c9402a56fa2b293595ff96caba19491b2312b61b145aecb1f2a"
+    }
+  ]
+}

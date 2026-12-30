@@ -1,0 +1,118 @@
+{
+  "name": "ns3-amazon-music",
+  "displayName": "ns3 Amazon Music",
+  "version": "1.0.0",
+  "description": "Amazon Music streaming provider for ns3: search, tracks, albums, artists, playlists, lyrics and stream URLs.",
+  "author": "Issan Naik",
+  "permissions": {
+    "network": [
+      "amz.dezalty.com",
+      "*.amz.dezalty.com"
+    ],
+    "storage": true,
+    "file": true
+  },
+  "type": [
+    "metadata_provider",
+    "download_provider"
+  ],
+  "skipMetadataEnrichment": false,
+  "skipBuiltInFallback": false,
+  "searchBehavior": {
+    "enabled": true,
+    "placeholder": "Search Amazon Music...",
+    "primary": false,
+    "thumbnailRatio": "square"
+  },
+  "urlHandler": {
+    "enabled": true,
+    "patterns": [
+      "music.amazon.com",
+      "amazon.com/music"
+    ]
+  },
+  "qualityOptions": [
+    {
+      "id": "Max",
+      "label": "Max",
+      "description": "FLAC up to 24-bit / 192 kHz"
+    },
+    {
+      "id": "Master",
+      "label": "Master",
+      "description": "FLAC up to 24-bit / 96 kHz"
+    },
+    {
+      "id": "High",
+      "label": "High",
+      "description": "FLAC up to 16-bit / 48 kHz"
+    },
+    {
+      "id": "Normal",
+      "label": "Normal",
+      "description": "Opus 320 kbps"
+    },
+    {
+      "id": "Medium",
+      "label": "Medium",
+      "description": "Opus 192 kbps"
+    },
+    {
+      "id": "Low",
+      "label": "Low",
+      "description": "Opus 48 kbps"
+    },
+    {
+      "id": "Free",
+      "label": "Free",
+      "description": "Low quality (free tier)"
+    }
+  ],
+  "settings": [
+    {
+      "key": "apiBaseUrl",
+      "label": "API Base URL",
+      "type": "text",
+      "default": "https://amz.dezalty.com",
+      "description": "Base URL of the Amazon Music API (public instance or self-hosted)"
+    },
+    {
+      "key": "accessToken",
+      "label": "Access Token",
+      "type": "text",
+      "default": "",
+      "description": "Amazon Music API access token (premium account required)",
+      "secret": true
+    },
+    {
+      "key": "quality",
+      "label": "Stream Quality",
+      "type": "select",
+      "options": [
+        "Max",
+        "Master",
+        "High",
+        "Normal",
+        "Medium",
+        "Low",
+        "Free"
+      ],
+      "default": "Normal",
+      "description": "Preferred audio quality for streams"
+    },
+    {
+      "key": "debug",
+      "label": "Debug Logging",
+      "type": "boolean",
+      "default": false,
+      "description": "Write detailed logs to help diagnose issues"
+    },
+    {
+      "key": "clear_cache",
+      "label": "Clear Cache",
+      "type": "button",
+      "action": "clearCache",
+      "description": "Remove cached API responses"
+    }
+  ]
+}
