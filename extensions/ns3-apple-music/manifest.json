@@ -1,8 +1,8 @@
 {
   "name": "ns3-apple-music",
   "displayName": "ns3 Apple Music",
-  "version": "1.0.5",
-  "description": "Apple Music online streaming provider for ns3: catalog search, albums, playlists, artists, charts, lyrics and Widevine DRM playback. Online streaming only; no offline downloads.",
+  "version": "1.0.6",
+  "description": "Apple Music online streaming provider for ns3: catalog search, albums, playlists, artists, charts, lyrics and full-track Widevine DRM playback. Online streaming only; no preview fallback, offline downloads, or file caching.",
   "author": "ns3",
   "permissions": {
     "network": [
@@ -88,18 +88,7 @@
         "sg"
       ],
       "default": "auto",
-      "description": "Apple Music catalog storefront. Auto follows the account or cookie storefront."
-    },
-    {
-      "key": "appleQuality",
-      "label": "Stream Mode",
-      "type": "select",
-      "options": [
-        "Auto",
-        "Preview"
-      ],
-      "default": "Auto",
-      "description": "Auto tries full DRM streaming then falls back to the official preview. Preview always uses the clear preview clip."
+      "description": "Apple Music catalog storefront. Auto follows the account or cookie storefront. Full-track playback still depends on Apple's catalog and account availability for that storefront; previews are disabled."
     },
     {
       "key": "appleThirdPartyLyrics",

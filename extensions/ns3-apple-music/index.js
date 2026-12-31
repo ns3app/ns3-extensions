@@ -985,6 +985,11 @@ function trackStorefront(trackId) {
 }
 
 function storefrontForTrack(trackId) {
+  // An explicitly configured storefront must override the storefront
+  // remembered from an earlier search result. Otherwise changing storefront
+  // in settings has no effect on already-listed tracks.
+  var explicit = configuredStorefront();
+  if (explicit) return explicit;
   var remembered = trackStorefront(trackId);
   if (remembered) return remembered;
   return storefront();
@@ -1026,23 +1031,6 @@ function artworkRawFromAttr(attr) {
 
 function coverFromAttr(attr, size) {
   return artworkUrl(artworkRawFromAttr(attr), size || 600);
-}
-
-function previewFromAttr(attr) {
-  if (!attr || typeof attr !== "object") return "";
-  var previews = attr.previews;
-  if (Array.isArray(previews)) {
-    for (var i = 0; i < previews.length; i++) {
-      var entry = previews[i];
-      if (!entry) continue;
-      if (typeof entry === "string" && entry.trim()) return entry.trim();
-      if (typeof entry === "object") {
-        var url = firstText(entry.url, entry.src);
-        if (url) return url;
-      }
-    }
-  }
-  return firstText(attr.previewUrl, attr.preview_url, attr.preview);
 }
 
 function hlsFromAttr(attr) {
@@ -1220,7 +1208,6 @@ function trackInfoFor(resource, sf) {
     cover: coverFromAttr(attr, 600) || existing.cover || "",
     durationMs: durationMsFromAttr(attr) || existing.durationMs || 0,
     isrc: firstText(attr.isrc) || existing.isrc || "",
-    preview: previewFromAttr(attr) || existing.preview || "",
     hls: hlsFromAttr(attr) || existing.hls || "",
     storefront: isStorefront(sf) ? sf : existing.storefront || "",
     data: existing.data || ""
@@ -1245,7 +1232,6 @@ function makeTrackFromResource(resource, sf, extra) {
   var artists = artistNameOfAttr(attr);
   var albumName = firstText(attr.albumName, attr.album_name);
   var cover = coverFromAttr(attr, 600) || (info && info.cover) || "";
-  var preview = previewFromAttr(attr) || (info && info.preview) || "";
   var duration = durationMsFromAttr(attr);
   var isrc = firstText(attr.isrc);
   var trackSf = isStorefront(sf) ? sf : info && info.storefront ? info.storefront : "";
@@ -1261,7 +1247,6 @@ function makeTrackFromResource(resource, sf, extra) {
     cover_url: cover,
     isrc: isrc,
     source: EXT_SOURCE,
-    preview_url: preview,
     apple_music_id: id,
     release_date: releaseDateFromAttr(attr),
     genre: genreFromAttr(attr),
@@ -1291,7 +1276,6 @@ function makeTrackFromResource(resource, sf, extra) {
     info.cover = cover;
     info.durationMs = duration;
     info.isrc = isrc;
-    info.preview = preview;
     info.storefront = trackSf || info.storefront;
     trackInfoById[id] = info;
   }
@@ -2086,14 +2070,14 @@ function checkAvailability(isrc, trackName, artistName) {
         return {
           available: true,
           track_id: track.id,
-          quality: isPreviewMode() ? "Preview" : "Auto"
+          quality: "Auto"
         };
       }
       if (tracks.length > 0) {
         return {
           available: true,
           track_id: tracks[0].id,
-          quality: isPreviewMode() ? "Preview" : "Auto"
+          quality: "Auto"
         };
       }
     } catch (error) {
@@ -2119,7 +2103,6 @@ function fallbackTrackFromInfo(info) {
     cover_url: info.cover || "",
     isrc: info.isrc || "",
     source: EXT_SOURCE,
-    preview_url: info.preview || "",
     apple_music_id: info.id,
     storefront: info.storefront || ""
   };
@@ -2147,7 +2130,7 @@ function getTrack(trackId) {
     debugLog("getTrack failed: " + errorText(error));
   }
   var info = trackInfoById[id];
-  return info && (info.name || info.preview || info.hls)
+  return info && (info.name || info.hls)
     ? fallbackTrackFromInfo(info)
     : null;
 }
@@ -2888,61 +2871,10 @@ function appleEnhancedHls(songId, sf) {
   }
 }
 
-function applePreviewUrl(songId) {
-  var sf = storefrontForTrack(songId) || storefront();
-  var body = ampGet(
-    "/v1/catalog/" + sf + "/songs/" + encodeURIComponent(songId),
-    { "extend": "extendedAssetUrls" },
-    false
-  );
-  var resources = parseResourceResponse(body);
-  if (!resources.length) {
-    throw new Error("apple song not found: " + songId);
-  }
-  var resource = resources[0];
-  var track = makeTrackFromResource(resource, sf);
-  if (track && track.preview_url) return track.preview_url;
-  var preview = previewFromAttr(resourceAttributes(resource));
-  if (preview) return preview;
-  throw new Error("apple music: no preview URL available");
-}
-
-function isPreviewMode(quality) {
-  if (quality !== undefined && quality !== null) {
-    if (str(quality).trim().toLowerCase().indexOf("preview") >= 0) return true;
-  }
-  return str(settings.appleQuality).trim().toLowerCase() === "preview";
-}
-
 function qualityLabelForGroup(group) {
   if (str(group).indexOf("256") >= 0) return "High";
   if (str(group).indexOf("128") >= 0) return "Standard";
   return "Low";
-}
-
-function buildPreviewStream(trackId, previewUrl) {
-  var info = trackInfoById[str(trackId)] || {};
-  return {
-    success: true,
-    url: previewUrl,
-    format: "m4a",
-    mime_type: "audio/mp4",
-    quality: "Preview",
-    stream_type: "progressive",
-    bitrate: 0,
-    title: info.name || "",
-    artist: info.artist || "",
-    cover_url: info.cover || "",
-    duration_ms: info.durationMs || 0,
-    preview: true,
-    drm: false,
-    drm_scheme: "",
-    drm_uuid: "",
-    license_server_url: "",
-    pssh: "",
-    client: "apple-music",
-    source: EXT_SOURCE
-  };
 }
 
 function buildDrmStream(
@@ -3014,19 +2946,9 @@ function getDownloadUrl(trackId, quality) {
   if (!id) {
     return { success: false, error: "Missing track id", error_type: "not_found" };
   }
-
-  if (isPreviewMode(quality)) {
-    try {
-      var previewOnly = applePreviewUrl(id);
-      return buildPreviewStream(id, previewOnly);
-    } catch (error) {
-      return {
-        success: false,
-        error: "Apple Music preview unavailable: " + errorText(error),
-        error_type: "stream_error"
-      };
-    }
-  }
+  // Preview playback is intentionally disabled. quality is kept in the
+  // signature for provider API compatibility, but every request must resolve
+  // to a full Widevine DRM stream or fail explicitly.
 
   var mediaToken = mediaUserToken();
   if (!mediaToken) {
@@ -3113,19 +3035,16 @@ function getDownloadUrl(trackId, quality) {
     );
   }
 
-  try {
-    var previewUrl = applePreviewUrl(id);
-    if (previewUrl) return buildPreviewStream(id, previewUrl);
-  } catch (error) {
-    return {
-      success: false,
-      error: "Apple Music stream unavailable: " + errorText(error),
-      error_type: "stream_error"
-    };
-  }
+  infoLog(
+    "full-track stream unavailable id=" + id +
+    " storefront=" + sf +
+    " token=" + tokenShape(mediaToken)
+  );
   return {
     success: false,
-    error: "No playable Apple Music stream found",
+    error:
+      "Apple Music full track is unavailable in storefront " + sf +
+      ". Preview playback is disabled.",
     error_type: "stream_error"
   };
 }
