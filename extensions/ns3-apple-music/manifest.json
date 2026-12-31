@@ -1,7 +1,7 @@
 {
   "name": "ns3-apple-music",
   "displayName": "ns3 Apple Music",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Apple Music online streaming provider for ns3: catalog search, albums, playlists, artists, charts, lyrics and Widevine DRM playback. Online streaming only; no offline downloads.",
   "author": "ns3",
   "permissions": {

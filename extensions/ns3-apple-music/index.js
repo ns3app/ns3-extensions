@@ -261,9 +261,9 @@ function urlHostForLog(value) {
 function tokenShape(token) {
   var value = str(token).trim();
   if (!value) return "missing";
-  var base64ish = /^[A-Za-z0-9+/=_-]+$/.test(value);
+  var valid = /^[A-Za-z0-9+/=_.-]+$/.test(value);
   var padding = value.length - value.replace(/=+$/, "").length;
-  return "len=" + value.length + " base64=" + base64ish + " padding=" + padding;
+  return "len=" + value.length + " valid=" + valid + " padding=" + padding;
 }
 
 function debugLog(message) {
@@ -385,13 +385,15 @@ function isValidTokenValue(value) {
   var text = str(value).trim();
   return text.length >= 16 &&
     text.length <= 20000 &&
-    /^[A-Za-z0-9+/=_-]+$/.test(text);
+    /^[A-Za-z0-9+/=_.-]+$/.test(text);
 }
 
 function normalizeTokenValue(value) {
   var text = str(value).trim();
   if (!text) return "";
   if (isValidTokenValue(text)) return text;
+  var unquoted = text.replace(/^["']+|["']+$/g, "").trim();
+  if (isValidTokenValue(unquoted)) return unquoted;
   if (text.indexOf("%") >= 0) {
     try {
       var decoded = decodeURIComponent(text).trim();
@@ -402,6 +404,8 @@ function normalizeTokenValue(value) {
   // turns it into spaces. Recover it when the rest is valid.
   var spaced = text.replace(/ /g, "+");
   if (isValidTokenValue(spaced)) return spaced;
+  var compact = text.replace(/\s+/g, "");
+  if (isValidTokenValue(compact)) return compact;
   return "";
 }
 
@@ -414,8 +418,9 @@ function mediaUserToken() {
   }
   // A cookie string without a media-user-token entry is not a raw token.
   if (raw.indexOf(";") >= 0) return "";
-  // Raw Music User Tokens are base64 and commonly end with "=" or "=="
-  // padding. Do not reject them just because they contain "=".
+  // Raw Music User Tokens have the Apple web "0." prefix, often include
+  // base64 padding "=", and should keep their dots. Do not reject them for
+  // containing "." or trailing "=".
   return normalizeTokenValue(raw);
 }
 
