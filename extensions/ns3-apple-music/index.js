@@ -381,18 +381,42 @@ function parseCookieParts(cookie) {
   return parts;
 }
 
+function isValidTokenValue(value) {
+  var text = str(value).trim();
+  return text.length >= 16 &&
+    text.length <= 20000 &&
+    /^[A-Za-z0-9+/=_-]+$/.test(text);
+}
+
+function normalizeTokenValue(value) {
+  var text = str(value).trim();
+  if (!text) return "";
+  if (isValidTokenValue(text)) return text;
+  if (text.indexOf("%") >= 0) {
+    try {
+      var decoded = decodeURIComponent(text).trim();
+      if (isValidTokenValue(decoded)) return decoded;
+    } catch (e) {}
+  }
+  // Older auth captures sometimes lost base64 "+" to form decoding, which
+  // turns it into spaces. Recover it when the rest is valid.
+  var spaced = text.replace(/ /g, "+");
+  if (isValidTokenValue(spaced)) return spaced;
+  return "";
+}
+
 function mediaUserToken() {
   var raw = str(settings.appleMediaUserToken).trim();
   if (!raw) return "";
   var parts = parseCookieParts(raw);
-  var named = str(parts["media-user-token"]).trim();
-  if (named) return named;
+  if (hasOwn(parts, "media-user-token")) {
+    return normalizeTokenValue(parts["media-user-token"]);
+  }
   // A cookie string without a media-user-token entry is not a raw token.
   if (raw.indexOf(";") >= 0) return "";
   // Raw Music User Tokens are base64 and commonly end with "=" or "=="
   // padding. Do not reject them just because they contain "=".
-  if (/^[A-Za-z0-9+/=_-]+$/.test(raw)) return raw;
-  return "";
+  return normalizeTokenValue(raw);
 }
 
 function userDeveloperToken() {
