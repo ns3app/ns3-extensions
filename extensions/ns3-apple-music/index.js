@@ -25,9 +25,6 @@ var APPLE_UNAUTHORIZED = /HTTP 40[13]\b/;
 var APPLE_TRACK_PAGE = 300;
 var CHART_CACHE_MS = 5 * 60 * 1000;
 var DEV_JWT_MARGIN_MS = 24 * 60 * 60 * 1000;
-var APPLE_RATE_LIMIT_MIN_MS = 5 * 1000;
-var APPLE_RATE_LIMIT_BASE_MS = 30 * 1000;
-var APPLE_RATE_LIMIT_MAX_MS = 30 * 60 * 1000;
 
 var WIDEVINE_UUID = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
 var WIDEVINE_KEYFORMAT =
@@ -186,9 +183,6 @@ var settings = {};
 
 var developerTokenCache = { token: "", freshUntil: 0 };
 var rejectedDeveloperToken = "";
-var appleRateLimitUntil = 0;
-var appleRateLimitLastAt = 0;
-var appleRateLimitStrikes = 0;
 var accountAttempted = false;
 var accountResult = null;
 var accountStorefront = "";
@@ -630,194 +624,7 @@ function appleFailureSummary(body) {
   return parts.join(" ");
 }
 
-function isAppleHostUrl(url) {
-  var host = urlHostForLog(url);
-  if (!host) return false;
-  var domains = ["apple.com", "itunes.com", "mzstatic.com"];
-  for (var i = 0; i < domains.length; i++) {
-    var domain = domains[i];
-    if (host === domain) return true;
-    var suffix = "." + domain;
-    if (host.length > suffix.length &&
-        host.slice(host.length - suffix.length) === suffix) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function headerValueFromResponse(headers, name) {
-  if (!headers || typeof headers !== "object") return "";
-  var wanted = str(name).toLowerCase();
-  for (var key in headers) {
-    if (!hasOwn(headers, key)) continue;
-    if (str(key).toLowerCase() !== wanted) continue;
-    var value = headers[key];
-    if (Array.isArray(value)) value = value.length ? value[0] : "";
-    return str(value).trim();
-  }
-  return "";
-}
-
-function parseRetryAfterMs(value) {
-  var raw = str(value).trim();
-  if (!raw) return 0;
-  if (/^\d+$/.test(raw)) {
-    return Math.max(0, parseInt(raw, 10) * 1000);
-  }
-  var parsed = Date.parse(raw);
-  if (!isNaN(parsed)) return Math.max(0, parsed - Date.now());
-  return 0;
-}
-
-function parseRetryAfterHeader(headers) {
-  return parseRetryAfterMs(headerValueFromResponse(headers, "retry-after"));
-}
-
-function appleRateLimitRemainingMs() {
-  var now = Date.now();
-  if (appleRateLimitUntil <= now) {
-    appleRateLimitUntil = 0;
-    return 0;
-  }
-  return appleRateLimitUntil - now;
-}
-
-function appleRateLimitError(retryAfterMs) {
-  var remaining = retryAfterMs > 0 ? retryAfterMs : appleRateLimitRemainingMs();
-  if (remaining <= 0) remaining = APPLE_RATE_LIMIT_BASE_MS;
-  var seconds = Math.max(1, Math.ceil(remaining / 1000));
-  var error = new Error(
-    "Apple Music is temporarily rate-limited. Please try again in " + seconds + "s."
-  );
-  error.appleRateLimited = true;
-  error.retryAfterMs = remaining;
-  error.status = 429;
-  return error;
-}
-
-function isAppleRateLimitError(error) {
-  if (!error) return false;
-  if (error.appleRateLimited === true) return true;
-  var text = errorText(error).toLowerCase();
-  return text.indexOf("rate-limited") >= 0 ||
-    text.indexOf("rate limited") >= 0 ||
-    text.indexOf("too many requests") >= 0 ||
-    text.indexOf("http 429") >= 0 ||
-    text.indexOf("status=429") >= 0;
-}
-
-function assertAppleRateLimitClear() {
-  var remaining = appleRateLimitRemainingMs();
-  if (remaining > 0) throw appleRateLimitError(remaining);
-}
-
-function isAppleRateLimitResponse(status, body, retryAfterMs) {
-  if (status === 429) return true;
-  if (status !== 403 && status !== 503) return false;
-  if (retryAfterMs > 0) return true;
-  return /rate[ -]?limit|too many requests|throttl/i.test(str(body));
-}
-
-function enterAppleRateLimit(url, status, retryAfterMs) {
-  var now = Date.now();
-  if (now - appleRateLimitLastAt > APPLE_RATE_LIMIT_MAX_MS) {
-    appleRateLimitStrikes = 0;
-  }
-  appleRateLimitStrikes = Math.min(appleRateLimitStrikes + 1, 8);
-  var exponential =
-    APPLE_RATE_LIMIT_BASE_MS *
-    Math.pow(2, Math.min(appleRateLimitStrikes - 1, 5));
-  var cooldown = Math.max(retryAfterMs > 0 ? retryAfterMs : 0, exponential);
-  cooldown = Math.max(
-    APPLE_RATE_LIMIT_MIN_MS,
-    Math.min(APPLE_RATE_LIMIT_MAX_MS, cooldown)
-  );
-  // Small positive jitter spreads retries across shared-account clients.
-  cooldown = Math.round(cooldown * (1 + Math.random() * 0.2));
-  cooldown = Math.min(APPLE_RATE_LIMIT_MAX_MS, cooldown);
-  appleRateLimitUntil = Math.max(appleRateLimitUntil, now + cooldown);
-  appleRateLimitLastAt = now;
-  var remaining = appleRateLimitUntil - now;
-  infoLog(
-    "rate limited host=" + urlHostForLog(url) +
-    " status=" + status +
-    " retryAfterMs=" + (retryAfterMs > 0 ? retryAfterMs : 0) +
-    " cooldownMs=" + remaining +
-    " strikes=" + appleRateLimitStrikes
-  );
-  return remaining;
-}
-
-function noteAppleSuccess(requestStartedAt) {
-  var startedAt = typeof requestStartedAt === "number"
-    ? requestStartedAt
-    : Date.now();
-  if (startedAt <= appleRateLimitLastAt) {
-    debugLog("ignoring stale Apple success from before rate-limit cooldown");
-    return;
-  }
-  if (appleRateLimitStrikes > 0 || appleRateLimitUntil > 0) {
-    debugLog("Apple rate-limit cooldown cleared after successful response");
-  }
-  appleRateLimitStrikes = 0;
-  appleRateLimitUntil = 0;
-}
-
-function syncRateLimitCooldown(retryAfterMs) {
-  var ms = Number(retryAfterMs);
-  if (!isFinite(ms)) ms = 0;
-  var now = Date.now();
-  if (ms <= 0) {
-    appleRateLimitUntil = 0;
-    appleRateLimitStrikes = 0;
-    return 0;
-  }
-  var cooldown = Math.max(
-    APPLE_RATE_LIMIT_MIN_MS,
-    Math.min(APPLE_RATE_LIMIT_MAX_MS, Math.round(ms))
-  );
-  var target = now + cooldown;
-  if (target > appleRateLimitUntil) appleRateLimitUntil = target;
-  appleRateLimitLastAt = now;
-  var remaining = appleRateLimitRemainingMs();
-  infoLog("rate-limit cooldown synced from player remainingMs=" + remaining);
-  return remaining;
-}
-
-function rateLimitedStreamResult(retryAfterMs) {
-  var remaining = retryAfterMs > 0 ? retryAfterMs : appleRateLimitRemainingMs();
-  if (remaining <= 0) remaining = APPLE_RATE_LIMIT_BASE_MS;
-  var seconds = Math.max(1, Math.ceil(remaining / 1000));
-  return {
-    success: false,
-    error:
-      "Apple Music is temporarily rate-limited. Please try again in " +
-      seconds + "s.",
-    error_type: "rate_limited",
-    retry_after_ms: remaining,
-    retry_after_s: seconds
-  };
-}
-
-function sessionRateLimitedResult(status, retryAfterMs, token) {
-  var remaining = retryAfterMs > 0 ? retryAfterMs : appleRateLimitRemainingMs();
-  if (remaining <= 0) remaining = APPLE_RATE_LIMIT_BASE_MS;
-  return {
-    valid: false,
-    rejected: false,
-    rateLimited: true,
-    status: status || 429,
-    retry_after_ms: remaining,
-    error: "Apple Music is temporarily rate-limited. Please try again later.",
-    tokenShape: tokenShape(token)
-  };
-}
-
 function curlResponse(url, headers) {
-  var appleUrl = isAppleHostUrl(url);
-  if (appleUrl) assertAppleRateLimitClear();
-  var requestStartedAt = Date.now();
   var response;
   try {
     response = http.get(String(url), headers || {});
@@ -830,41 +637,16 @@ function curlResponse(url, headers) {
   var body = response && response.body !== undefined && response.body !== null
     ? String(response.body)
     : "";
-  var responseHeaders =
-    response && response.headers && typeof response.headers === "object"
-      ? response.headers
-      : {};
-  var result = {
+  return {
     status: status,
     ok: !!(response && response.ok),
-    body: body,
-    headers: responseHeaders,
-    rateLimited: false,
-    retryAfterMs: 0
+    body: body
   };
-  if (appleUrl) {
-    var retryAfterHeaderMs = parseRetryAfterHeader(responseHeaders);
-    if (isAppleRateLimitResponse(status, body, retryAfterHeaderMs)) {
-      result.rateLimited = true;
-      result.ok = false;
-      result.retryAfterMs = enterAppleRateLimit(
-        url,
-        status,
-        retryAfterHeaderMs
-      );
-    } else if (result.ok) {
-      noteAppleSuccess(requestStartedAt);
-    }
-  }
-  return result;
 }
 
 function curlGet(url, headers) {
   var response = curlResponse(url, headers);
   if (!response.ok) {
-    if (response.rateLimited) {
-      throw appleRateLimitError(response.retryAfterMs);
-    }
     var detail = appleFailureSummary(response.body);
     throw new Error(
       "HTTP " + response.status +
@@ -886,7 +668,6 @@ function tokenStatus(token) {
     );
     return "";
   } catch (e) {
-    if (isAppleRateLimitError(e)) throw e;
     return errorText(e);
   }
 }
@@ -934,7 +715,6 @@ function ensureAutoDeveloperToken(forceRefresh) {
         "Accept": "application/javascript, text/javascript, */*"
       });
     } catch (error) {
-      if (isAppleRateLimitError(error)) throw error;
       lastError = "apple: bundle fetch failed (" + errorText(error) + ")";
       continue;
     }
@@ -1001,7 +781,6 @@ function appleApiGet(full, headers) {
   try {
     return perform(auth.token);
   } catch (error) {
-    if (isAppleRateLimitError(error)) throw error;
     if (!APPLE_UNAUTHORIZED.test(errorText(error))) throw error;
     if (auth.userSupplied) {
       // A bundled owner developer token can expire. Stop using the stale
@@ -1014,7 +793,6 @@ function appleApiGet(full, headers) {
     try {
       refreshed = resolveDeveloperToken(true);
     } catch (refreshError) {
-      if (isAppleRateLimitError(refreshError)) throw refreshError;
       throw error;
     }
     return perform(refreshed.token);
@@ -1088,17 +866,6 @@ function validateSession() {
   try {
     resolved = resolveDeveloperToken(false);
   } catch (error) {
-    if (isAppleRateLimitError(error)) {
-      infoLog(
-        "session validation rate limited token=" + tokenShape(token) +
-        " retryAfterMs=" + appleRateLimitRemainingMs()
-      );
-      return sessionRateLimitedResult(
-        429,
-        appleRateLimitRemainingMs(),
-        token
-      );
-    }
     infoLog(
       "session validation skipped token=" + tokenShape(token) +
       " error=" + errorText(error)
@@ -1123,20 +890,8 @@ function validateSession() {
   var response;
   try {
     response = fetchStorefront(resolved.token);
-    if (response.rateLimited) {
-      infoLog(
-        "session validation rate limited token=" + tokenShape(token) +
-        " retryAfterMs=" + response.retryAfterMs
-      );
-      return sessionRateLimitedResult(
-        response.status,
-        response.retryAfterMs,
-        token
-      );
-    }
     if (
       !response.ok &&
-      !response.rateLimited &&
       APPLE_UNAUTHORIZED.test("HTTP " + response.status)
     ) {
       if (resolved.userSupplied) {
@@ -1150,17 +905,6 @@ function validateSession() {
       try {
         refreshed = resolveDeveloperToken(true);
       } catch (refreshError) {
-        if (isAppleRateLimitError(refreshError)) {
-          infoLog(
-            "session validation rate limited token=" + tokenShape(token) +
-            " retryAfterMs=" + appleRateLimitRemainingMs()
-          );
-          return sessionRateLimitedResult(
-            429,
-            appleRateLimitRemainingMs(),
-            token
-          );
-        }
         debugLog(
           "session validation token refresh failed: " +
           errorText(refreshError)
@@ -1169,31 +913,9 @@ function validateSession() {
       if (refreshed) {
         resolved = refreshed;
         response = fetchStorefront(resolved.token);
-        if (response.rateLimited) {
-          infoLog(
-            "session validation rate limited token=" + tokenShape(token) +
-            " retryAfterMs=" + response.retryAfterMs
-          );
-          return sessionRateLimitedResult(
-            response.status,
-            response.retryAfterMs,
-            token
-          );
-        }
       }
     }
   } catch (error) {
-    if (isAppleRateLimitError(error)) {
-      infoLog(
-        "session validation rate limited token=" + tokenShape(token) +
-        " retryAfterMs=" + appleRateLimitRemainingMs()
-      );
-      return sessionRateLimitedResult(
-        429,
-        appleRateLimitRemainingMs(),
-        token
-      );
-    }
     infoLog(
       "session validation request failed token=" + tokenShape(token) +
       " error=" + errorText(error)
@@ -2377,7 +2099,6 @@ function getRecommendations(seedId, limit, exclude, profile) {
       }
     } catch (error) {
       debugLog("recommendations query failed: " + errorText(error));
-      if (isAppleRateLimitError(error)) return out;
     }
   }
 
@@ -2392,7 +2113,6 @@ function getRecommendations(seedId, limit, exclude, profile) {
       }
     } catch (error) {
       debugLog("recommendations chart failed: " + errorText(error));
-      if (isAppleRateLimitError(error)) return out;
     }
   }
 
@@ -2777,7 +2497,6 @@ function appleNativeLyrics(trackId, sf) {
       );
     } catch (error) {
       debugLog("native lyrics " + endpoint + " failed: " + errorText(error));
-      if (isAppleRateLimitError(error)) break;
       continue;
     }
     var resources = parseResourceResponse(body);
@@ -3112,7 +2831,6 @@ function appleHlsVariant(masterUrl) {
     try {
       media = curlGet(playlistUrl, { "User-Agent": APPLE_WEB_UA });
     } catch (error) {
-      if (isAppleRateLimitError(error)) throw error;
       debugLog("media playlist failed: " + errorText(error));
       continue;
     }
@@ -3197,7 +2915,6 @@ function applePlaybackAsset(songId) {
       licenseEndpoint: licenseEndpoint
     };
   } catch (error) {
-    if (isAppleRateLimitError(error)) throw error;
     infoLog(
       "play/assets failed id=" + songId +
       " token=" + tokenShape(mediaUserToken()) +
@@ -3219,7 +2936,6 @@ function appleEnhancedHls(songId, sf) {
     rememberTrackResource(resources[0], sf);
     return hlsFromAttr(resourceAttributes(resources[0]));
   } catch (error) {
-    if (isAppleRateLimitError(error)) throw error;
     debugLog("enhancedHls lookup failed: " + errorText(error));
     return "";
   }
@@ -3316,14 +3032,6 @@ function getDownloadUrl(trackId, quality) {
       error_type: "auth_required"
     };
   }
-  var rateRemaining = appleRateLimitRemainingMs();
-  if (rateRemaining > 0) {
-    infoLog(
-      "stream blocked by rate-limit cooldown id=" + id +
-      " remainingMs=" + rateRemaining
-    );
-    return rateLimitedStreamResult(rateRemaining);
-  }
   var sf = storefrontForTrack(id) || storefront();
   var tried = {};
   var candidates = [
@@ -3354,17 +3062,6 @@ function getDownloadUrl(trackId, quality) {
     try {
       result = candidate.run();
     } catch (error) {
-      if (isAppleRateLimitError(error)) {
-        infoLog(
-          "stream candidate " + candidate.name + " rate limited id=" + id +
-          " retryAfterMs=" + appleRateLimitRemainingMs()
-        );
-        return rateLimitedStreamResult(
-          error.retryAfterMs > 0
-            ? error.retryAfterMs
-            : appleRateLimitRemainingMs()
-        );
-      }
       debugLog(
         "stream candidate " + candidate.name + " failed: " + errorText(error)
       );
@@ -3379,17 +3076,6 @@ function getDownloadUrl(trackId, quality) {
     try {
       variant = appleHlsVariant(master);
     } catch (error) {
-      if (isAppleRateLimitError(error)) {
-        infoLog(
-          "HLS request rate limited id=" + id +
-          " retryAfterMs=" + appleRateLimitRemainingMs()
-        );
-        return rateLimitedStreamResult(
-          error.retryAfterMs > 0
-            ? error.retryAfterMs
-            : appleRateLimitRemainingMs()
-        );
-      }
       debugLog("HLS master failed: " + errorText(error));
       continue;
     }
@@ -3398,17 +3084,6 @@ function getDownloadUrl(trackId, quality) {
     try {
       devToken = resolveDeveloperToken(false).token;
     } catch (error) {
-      if (isAppleRateLimitError(error)) {
-        infoLog(
-          "developer token rate limited id=" + id +
-          " retryAfterMs=" + appleRateLimitRemainingMs()
-        );
-        return rateLimitedStreamResult(
-          error.retryAfterMs > 0
-            ? error.retryAfterMs
-            : appleRateLimitRemainingMs()
-        );
-      }
       debugLog("developer token unavailable: " + errorText(error));
       continue;
     }
@@ -3705,9 +3380,7 @@ function getOwnerSessionForExport() {
   try {
     developerToken = resolveDeveloperToken(false).token;
   } catch (error) {
-    if (!isAppleRateLimitError(error)) {
-      debugLog("developer token export unavailable: " + errorText(error));
-    }
+    debugLog("developer token export unavailable: " + errorText(error));
   }
   if (developerToken) payload.developerToken = developerToken;
   return payload;
@@ -3748,6 +3421,5 @@ registerExtension({
   getAccountInfo: getAccountInfo,
   validateSession: validateSession,
   getAuthorizationDeveloperToken: getAuthorizationDeveloperToken,
-  getOwnerSessionForExport: getOwnerSessionForExport,
-  syncRateLimitCooldown: syncRateLimitCooldown
+  getOwnerSessionForExport: getOwnerSessionForExport
 });

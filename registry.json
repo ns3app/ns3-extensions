@@ -13,9 +13,9 @@
       "id": "ns3-apple-music",
       "displayName": "ns3 Apple Music",
       "description": "Apple Music online streaming provider for ns3: catalog search, albums, playlists, artists, charts, lyrics and full-track Widevine DRM playback. Online streaming only; no preview fallback, offline downloads, or file caching.",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "url": "https://raw.githubusercontent.com/ns3app/ns3-extensions/main/packages/ns3-apple-music.ns3ext",
-      "sha256": "58b465c21042e8e4d51620af210dbbc1b532a27ab48112891ae235112117e680"
+      "sha256": "b8678a6982088ca16b8e6fb35ba56ae0fb0faad5761e798e048fcc52a74c814d"
     },
     {
       "id": "ns3-stream",
