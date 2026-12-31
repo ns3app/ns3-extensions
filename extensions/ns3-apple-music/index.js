@@ -52,7 +52,49 @@ var APPLE_STOREFRONTS = [
   ["jp", "日本"],
   ["kr", "韩国"],
   ["gb", "英国"],
-  ["sg", "新加坡"]
+  ["sg", "新加坡"],
+  ["in", "印度"],
+  ["au", "澳大利亚"],
+  ["ca", "加拿大"],
+  ["de", "德国"],
+  ["fr", "法国"],
+  ["es", "西班牙"],
+  ["it", "意大利"],
+  ["nl", "荷兰"],
+  ["br", "巴西"],
+  ["mx", "墨西哥"],
+  ["id", "印度尼西亚"],
+  ["th", "泰国"],
+  ["my", "马来西亚"],
+  ["ph", "菲律宾"],
+  ["vn", "越南"],
+  ["tr", "土耳其"],
+  ["ae", "阿联酋"],
+  ["sa", "沙特阿拉伯"],
+  ["za", "南非"],
+  ["nz", "新西兰"],
+  ["se", "瑞典"],
+  ["no", "挪威"],
+  ["dk", "丹麦"],
+  ["fi", "芬兰"],
+  ["pl", "波兰"],
+  ["ru", "俄罗斯"],
+  ["ua", "乌克兰"],
+  ["ar", "阿根廷"],
+  ["cl", "智利"],
+  ["co", "哥伦比亚"],
+  ["eg", "埃及"],
+  ["ng", "尼日利亚"],
+  ["il", "以色列"],
+  ["gr", "希腊"],
+  ["pt", "葡萄牙"],
+  ["ie", "爱尔兰"],
+  ["at", "奥地利"],
+  ["ch", "瑞士"],
+  ["be", "比利时"],
+  ["cz", "捷克"],
+  ["ro", "罗马尼亚"],
+  ["hu", "匈牙利"]
 ];
 
 var APPLE_CATEGORIES = [
@@ -591,8 +633,17 @@ function appleFailureSummary(body) {
 function isAppleHostUrl(url) {
   var host = urlHostForLog(url);
   if (!host) return false;
-  return host === "apple.com" ||
-    (host.length > 10 && host.slice(host.length - 10) === ".apple.com");
+  var domains = ["apple.com", "itunes.com", "mzstatic.com"];
+  for (var i = 0; i < domains.length; i++) {
+    var domain = domains[i];
+    if (host === domain) return true;
+    var suffix = "." + domain;
+    if (host.length > suffix.length &&
+        host.slice(host.length - suffix.length) === suffix) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function headerValueFromResponse(headers, name) {
@@ -698,12 +749,40 @@ function enterAppleRateLimit(url, status, retryAfterMs) {
   return remaining;
 }
 
-function noteAppleSuccess() {
+function noteAppleSuccess(requestStartedAt) {
+  var startedAt = typeof requestStartedAt === "number"
+    ? requestStartedAt
+    : Date.now();
+  if (startedAt <= appleRateLimitLastAt) {
+    debugLog("ignoring stale Apple success from before rate-limit cooldown");
+    return;
+  }
   if (appleRateLimitStrikes > 0 || appleRateLimitUntil > 0) {
     debugLog("Apple rate-limit cooldown cleared after successful response");
   }
   appleRateLimitStrikes = 0;
   appleRateLimitUntil = 0;
+}
+
+function syncRateLimitCooldown(retryAfterMs) {
+  var ms = Number(retryAfterMs);
+  if (!isFinite(ms)) ms = 0;
+  var now = Date.now();
+  if (ms <= 0) {
+    appleRateLimitUntil = 0;
+    appleRateLimitStrikes = 0;
+    return 0;
+  }
+  var cooldown = Math.max(
+    APPLE_RATE_LIMIT_MIN_MS,
+    Math.min(APPLE_RATE_LIMIT_MAX_MS, Math.round(ms))
+  );
+  var target = now + cooldown;
+  if (target > appleRateLimitUntil) appleRateLimitUntil = target;
+  appleRateLimitLastAt = now;
+  var remaining = appleRateLimitRemainingMs();
+  infoLog("rate-limit cooldown synced from player remainingMs=" + remaining);
+  return remaining;
 }
 
 function rateLimitedStreamResult(retryAfterMs) {
@@ -738,6 +817,7 @@ function sessionRateLimitedResult(status, retryAfterMs, token) {
 function curlResponse(url, headers) {
   var appleUrl = isAppleHostUrl(url);
   if (appleUrl) assertAppleRateLimitClear();
+  var requestStartedAt = Date.now();
   var response;
   try {
     response = http.get(String(url), headers || {});
@@ -773,7 +853,7 @@ function curlResponse(url, headers) {
         retryAfterHeaderMs
       );
     } else if (result.ok) {
-      noteAppleSuccess();
+      noteAppleSuccess(requestStartedAt);
     }
   }
   return result;
@@ -3232,7 +3312,7 @@ function getDownloadUrl(trackId, quality) {
     );
     return {
       success: false,
-      error: "Apple Music session token is missing or invalid. Sign in again.",
+      error: "Apple Music session is unavailable.",
       error_type: "auth_required"
     };
   }
@@ -3407,19 +3487,15 @@ function topLists() {
   for (var i = 0; i < APPLE_STOREFRONTS.length; i++) {
     var code = APPLE_STOREFRONTS[i][0];
     var name = APPLE_STOREFRONTS[i][1];
+    // Use only an already-cached chart cover; never fan out one Apple API
+    // call per storefront when the top-list screen opens.
     var cover = "";
-    try {
-      var entries = chartEntries({
-        feed: "most-played",
-        media: "songs",
-        storefront: code
-      });
-      var first = entries.length ? entries[0] : null;
+    var cachedChart = chartCache["most-played:songs:" + code];
+    if (cachedChart && cachedChart.entries && cachedChart.entries.length) {
+      var first = cachedChart.entries[0];
       if (first) {
         cover = artworkUrl(artworkRawFromAttr(resourceAttributes(first)), 600);
       }
-    } catch (error) {
-      debugLog("chart cover failed for " + code + ": " + errorText(error));
     }
     out.push({
       id: "most-played:songs:" + code,
@@ -3672,5 +3748,6 @@ registerExtension({
   getAccountInfo: getAccountInfo,
   validateSession: validateSession,
   getAuthorizationDeveloperToken: getAuthorizationDeveloperToken,
-  getOwnerSessionForExport: getOwnerSessionForExport
+  getOwnerSessionForExport: getOwnerSessionForExport,
+  syncRateLimitCooldown: syncRateLimitCooldown
 });
