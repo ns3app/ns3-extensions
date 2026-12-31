@@ -3000,19 +3000,27 @@ function getDownloadUrl(trackId, quality) {
   }
 
   var mediaToken = mediaUserToken();
+  if (!mediaToken) {
+    infoLog(
+      "stream blocked without valid media token id=" + id +
+      " stored=" + tokenShape(str(settings.appleMediaUserToken).trim())
+    );
+    return {
+      success: false,
+      error: "Apple Music session token is missing or invalid. Sign in again.",
+      error_type: "auth_required"
+    };
+  }
   var sf = storefrontForTrack(id) || storefront();
   var tried = {};
-  var candidates = [];
-  if (mediaToken) {
-    candidates.push({
+  var candidates = [
+    {
       name: "play-assets",
       run: function () {
         return applePlaybackAsset(id);
       }
-    });
-  } else {
-    infoLog("stream resolving without media token id=" + id);
-  }
+    }
+  ];
   candidates.push({
     name: "catalog-track",
     run: function () {
