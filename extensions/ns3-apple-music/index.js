@@ -16,6 +16,7 @@ var EXT_SOURCE = "ns3-apple-music";
 var APPLE_HOME = "https://music.apple.com";
 var APPLE_BETA_HOME = "https://beta.music.apple.com/";
 var AMP_API = "https://amp-api.music.apple.com";
+var API_MEDIA = "https://api.music.apple.com";
 var LICENSE_ENDPOINT =
   "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense";
 var APPLE_WEB_UA =
@@ -252,6 +253,19 @@ function errorText(error) {
   return String(error);
 }
 
+function urlHostForLog(value) {
+  var match = /^https?:\/\/([^\/?#]+)/i.exec(str(value).trim());
+  return match && match[1] ? match[1].toLowerCase() : "";
+}
+
+function tokenShape(token) {
+  var value = str(token).trim();
+  if (!value) return "missing";
+  var base64ish = /^[A-Za-z0-9+/=_-]+$/.test(value);
+  var padding = value.length - value.replace(/=+$/, "").length;
+  return "len=" + value.length + " base64=" + base64ish + " padding=" + padding;
+}
+
 function debugLog(message) {
   if (settings.appleDebug === true) {
     log.info("ns3 Apple Music: " + String(message || ""));
@@ -262,6 +276,10 @@ function warnLog(message) {
   if (settings.appleDebug === true) {
     log.warn("ns3 Apple Music: " + String(message || ""));
   }
+}
+
+function infoLog(message) {
+  log.info("ns3 Apple Music: " + String(message || ""));
 }
 
 /* -------------------------------------------------------------------------- */
@@ -364,14 +382,16 @@ function parseCookieParts(cookie) {
 }
 
 function mediaUserToken() {
-  var raw = str(settings.appleMediaUserToken);
+  var raw = str(settings.appleMediaUserToken).trim();
+  if (!raw) return "";
   var parts = parseCookieParts(raw);
   var named = str(parts["media-user-token"]).trim();
   if (named) return named;
-  var trimmed = raw.trim();
-  if (trimmed && trimmed.indexOf("=") < 0 && trimmed.indexOf(";") < 0) {
-    return trimmed;
-  }
+  // A cookie string without a media-user-token entry is not a raw token.
+  if (raw.indexOf(";") >= 0) return "";
+  // Raw Music User Tokens are base64 and commonly end with "=" or "=="
+  // padding. Do not reject them just because they contain "=".
+  if (/^[A-Za-z0-9+/=_-]+$/.test(raw)) return raw;
   return "";
 }
 
@@ -407,17 +427,50 @@ function decodeBase64UrlText(value) {
   }
 }
 
-function jwtExpirySeconds(token) {
+function jwtPart(token, index) {
   var pieces = str(token).split(".");
-  if (pieces.length < 2) return null;
-  var payload = decodeBase64UrlText(pieces[1]);
-  if (!payload) return null;
-  var parsed = parseJsonSafe(payload);
-  if (!parsed || typeof parsed !== "object") return null;
+  if (pieces.length <= index) return null;
+  var decoded = decodeBase64UrlText(pieces[index]);
+  if (!decoded) return null;
+  var parsed = parseJsonSafe(decoded);
+  return parsed && typeof parsed === "object" ? parsed : null;
+}
+
+function jwtHeader(token) {
+  return jwtPart(token, 0) || {};
+}
+
+function jwtPayload(token) {
+  return jwtPart(token, 1) || {};
+}
+
+function jwtExpirySeconds(token) {
+  var parsed = jwtPart(token, 1);
+  if (!parsed) return null;
   var exp = parsed.exp;
   if (typeof exp === "number" && isFinite(exp)) return exp;
   if (typeof exp === "string" && /^\d+$/.test(exp)) return Number(exp);
   return null;
+}
+
+function isWebPlayDeveloperToken(token) {
+  var header = jwtHeader(token);
+  var payload = jwtPayload(token);
+  return header.kid === "WebPlayKid" && payload.iss === "AMPWebPlay";
+}
+
+function jwtSummary(token) {
+  var header = jwtHeader(token);
+  var payload = jwtPayload(token);
+  var exp = jwtExpirySeconds(token);
+  var parts = [];
+  if (header.kid) parts.push("kid=" + str(header.kid));
+  if (payload.iss) parts.push("iss=" + str(payload.iss));
+  if (exp !== null) {
+    var remaining = Math.round((exp * 1000 - Date.now()) / 3600000);
+    parts.push("expiresInHours=" + remaining);
+  }
+  return parts.join(" ");
 }
 
 function jwtExpired(token, nowMs) {
@@ -464,25 +517,75 @@ function appleTokens(js) {
 /* HTTP                                                                       */
 /* -------------------------------------------------------------------------- */
 
-function curlGet(url, headers) {
+function appleFailureSummary(body) {
+  var text = str(body).trim();
+  if (!text) return "";
+  var parsed = parseJsonSafe(text);
+  if (!parsed || typeof parsed !== "object") return "";
+  var parts = [];
+  function add(label, value) {
+    var clean = str(value).replace(/\s+/g, " ").trim();
+    if (!clean) return;
+    if (clean.length > 140) clean = clean.slice(0, 140);
+    parts.push(label + "=" + clean);
+  }
+  if (parsed.failureType !== undefined && parsed.failureType !== null) {
+    add("failureType", parsed.failureType);
+  }
+  if (parsed.status !== undefined && parsed.status !== null) {
+    add("status", parsed.status);
+  }
+  if (parsed.customerMessage) add("message", parsed.customerMessage);
+  if (parsed.message) add("message", parsed.message);
+  if (parsed.errorCode !== undefined && parsed.errorCode !== null) {
+    add("errorCode", parsed.errorCode);
+  }
+  if (Array.isArray(parsed.errors) && parsed.errors.length) {
+    var first = parsed.errors[0] || {};
+    var errorTextValue = [first.title, first.detail, first.status]
+      .filter(function (entry) {
+        return entry !== undefined && entry !== null && str(entry).trim() !== "";
+      })
+      .join(" / ");
+    add("error", errorTextValue);
+  }
+  return parts.join(" ");
+}
+
+function curlResponse(url, headers) {
   var response;
   try {
     response = http.get(String(url), headers || {});
   } catch (error) {
     throw new Error("Apple request failed: " + errorText(error));
   }
-  if (!response || !response.ok) {
-    var status = response && response.statusCode !== undefined
-      ? response.statusCode
-      : 0;
-    throw new Error("HTTP " + status + " for Apple Music request");
-  }
-  return response.body === undefined || response.body === null
-    ? ""
-    : String(response.body);
+  var status = response && response.statusCode !== undefined
+    ? response.statusCode
+    : 0;
+  var body = response && response.body !== undefined && response.body !== null
+    ? String(response.body)
+    : "";
+  return {
+    status: status,
+    ok: !!(response && response.ok),
+    body: body
+  };
 }
 
-function tokenWorks(token) {
+function curlGet(url, headers) {
+  var response = curlResponse(url, headers);
+  if (!response.ok) {
+    var detail = appleFailureSummary(response.body);
+    throw new Error(
+      "HTTP " + response.status +
+      (detail ? " (" + detail + ")" : "") +
+      " for Apple Music request"
+    );
+  }
+  return response.body;
+}
+
+function tokenStatus(token) {
   try {
     curlGet(
       AMP_API + "/v1/catalog/us/search?term=apple&types=songs&limit=1",
@@ -491,10 +594,24 @@ function tokenWorks(token) {
         "Origin": APPLE_HOME
       }
     );
-    return true;
+    return "";
   } catch (e) {
-    return false;
+    return errorText(e);
   }
+}
+
+function tokenWorks(token) {
+  return tokenStatus(token) === "";
+}
+
+function developerTokenRank(token) {
+  var header = jwtHeader(token);
+  var payload = jwtPayload(token);
+  var kid = str(header.kid);
+  var iss = str(payload.iss);
+  if (kid === "WebPlayKid" && iss === "AMPWebPlay") return 3;
+  if (kid === "WebPlayKid" || iss === "AMPWebPlay") return 2;
+  return 1;
 }
 
 function ensureAutoDeveloperToken(forceRefresh) {
@@ -531,16 +648,19 @@ function ensureAutoDeveloperToken(forceRefresh) {
     }
     var tokens = appleTokens(js);
     if (!tokens.length) continue;
+    var ordered = tokens.slice(0);
+    ordered.sort(function (a, b) {
+      return developerTokenRank(b) - developerTokenRank(a);
+    });
     var chosen = "";
-    if (tokens.length === 1) {
-      chosen = tokens[0];
-    } else {
-      for (var t = 0; t < tokens.length; t++) {
-        if (tokenWorks(tokens[t])) {
-          chosen = tokens[t];
-          break;
-        }
+    var rejected = "";
+    for (var t = 0; t < ordered.length; t++) {
+      var status = tokenStatus(ordered[t]);
+      if (!status) {
+        chosen = ordered[t];
+        break;
       }
+      if (!rejected) rejected = status;
     }
     if (chosen) {
       var exp = jwtExpirySeconds(chosen);
@@ -548,37 +668,34 @@ function ensureAutoDeveloperToken(forceRefresh) {
         developerTokenCache.token = chosen;
         developerTokenCache.freshUntil = exp * 1000 - DEV_JWT_MARGIN_MS;
       }
+      infoLog(
+        "developer token selected " + jwtSummary(chosen) +
+        " candidates=" + tokens.length +
+        " rank=" + developerTokenRank(chosen)
+      );
       return chosen;
     }
     lastError =
-      "apple: no usable token in " + bundle + " (" + tokens.length + " candidates)";
+      "apple: no usable token in " + bundle + " (" + tokens.length +
+      " candidates" + (rejected ? ", " + rejected : "") + ")";
   }
   throw new Error(lastError);
 }
 
 function resolveDeveloperToken(forceRefresh) {
   var userToken = userDeveloperToken();
-  if (userToken) return { token: userToken, userSupplied: true };
+  if (userToken) {
+    debugLog("using configured developer token " + jwtSummary(userToken));
+    return { token: userToken, userSupplied: true };
+  }
   return {
     token: ensureAutoDeveloperToken(!!forceRefresh),
     userSupplied: false
   };
 }
 
-function ampGetRaw(uri, mediaTokenHeader) {
-  var full = /^https?:\/\//i.test(uri) ? uri : AMP_API + uri;
-  var mediaToken = mediaUserToken();
-  var cookieHeader = mediaToken ? "media-user-token=" + mediaToken : "";
+function appleApiGet(full, headers) {
   var auth = resolveDeveloperToken(false);
-  var headers = {
-    "Origin": APPLE_HOME,
-    "Referer": APPLE_HOME + "/",
-    "Accept": "application/json"
-  };
-  if (mediaToken) headers["Cookie"] = cookieHeader;
-  if (mediaTokenHeader && mediaToken) {
-    headers["media-user-token"] = mediaToken;
-  }
 
   function perform(token) {
     var requestHeaders = {};
@@ -600,6 +717,24 @@ function ampGetRaw(uri, mediaTokenHeader) {
   }
 }
 
+function ampGetRaw(uri, mediaTokenHeader) {
+  var full = /^https?:\/\//i.test(uri) ? uri : AMP_API + uri;
+  var mediaToken = mediaUserToken();
+  var headers = {
+    "Origin": APPLE_HOME,
+    "Referer": APPLE_HOME + "/",
+    "Accept": "application/json"
+  };
+  if (mediaToken) {
+    headers["Cookie"] = "media-user-token=" + mediaToken;
+    if (mediaTokenHeader) {
+      headers["media-user-token"] = mediaToken;
+      headers["X-Apple-Music-User-Token"] = mediaToken;
+    }
+  }
+  return appleApiGet(full, headers);
+}
+
 function ampGet(uri, params, mediaTokenHeader) {
   var full = uri.charAt(0) === "/" ? AMP_API + uri : uri;
   var query = encodeParams(params || {});
@@ -607,6 +742,132 @@ function ampGet(uri, params, mediaTokenHeader) {
     full += (full.indexOf("?") >= 0 ? "&" : "?") + query;
   }
   return ampGetRaw(full, mediaTokenHeader === true);
+}
+
+function mediaApiGet(uri, params, tokenMode) {
+  var full = /^https?:\/\//i.test(uri) ? uri : API_MEDIA + uri;
+  var query = encodeParams(params || {});
+  if (query) {
+    full += (full.indexOf("?") >= 0 ? "&" : "?") + query;
+  }
+  var mediaToken = mediaUserToken();
+  var headers = {
+    "Origin": APPLE_HOME,
+    "Referer": APPLE_HOME + "/",
+    "Accept": "application/json"
+  };
+  if (mediaToken) {
+    if (tokenMode === "x-apple") {
+      headers["X-Apple-Music-User-Token"] = mediaToken;
+    } else if (tokenMode === "music-user-token") {
+      headers["Music-User-Token"] = mediaToken;
+    } else {
+      headers["Music-User-Token"] = mediaToken;
+      headers["X-Apple-Music-User-Token"] = mediaToken;
+    }
+  }
+  return appleApiGet(full, headers);
+}
+
+function validateSession() {
+  var token = mediaUserToken();
+  if (!token) {
+    return {
+      valid: false,
+      rejected: false,
+      status: 0,
+      error: "Not connected",
+      tokenShape: tokenShape(token)
+    };
+  }
+  var resolved;
+  try {
+    resolved = resolveDeveloperToken(false);
+  } catch (error) {
+    infoLog(
+      "session validation skipped token=" + tokenShape(token) +
+      " error=" + errorText(error)
+    );
+    return {
+      valid: false,
+      rejected: false,
+      status: 0,
+      error: "Developer token unavailable: " + errorText(error),
+      tokenShape: tokenShape(token)
+    };
+  }
+  function fetchStorefront(devToken) {
+    return curlResponse(API_MEDIA + "/v1/me/storefront", {
+      "Origin": APPLE_HOME,
+      "Referer": APPLE_HOME + "/",
+      "Accept": "application/json",
+      "Authorization": "Bearer " + devToken,
+      "Music-User-Token": token
+    });
+  }
+  var response;
+  try {
+    response = fetchStorefront(resolved.token);
+    if (
+      !response.ok &&
+      !resolved.userSupplied &&
+      APPLE_UNAUTHORIZED.test("HTTP " + response.status)
+    ) {
+      resolved = resolveDeveloperToken(true);
+      response = fetchStorefront(resolved.token);
+    }
+  } catch (error) {
+    infoLog(
+      "session validation request failed token=" + tokenShape(token) +
+      " error=" + errorText(error)
+    );
+    return {
+      valid: false,
+      rejected: false,
+      status: 0,
+      error: errorText(error),
+      tokenShape: tokenShape(token)
+    };
+  }
+  var devInfo = jwtSummary(resolved.token);
+  if (response.ok) {
+    var parsed = parseJsonSafe(response.body);
+    var storefront = "";
+    if (parsed && Array.isArray(parsed.data) && parsed.data[0]) {
+      storefront = str(parsed.data[0].id).trim().toLowerCase();
+    }
+    if (isStorefront(storefront)) accountStorefront = storefront;
+    infoLog(
+      "session validation ok token=" + tokenShape(token) +
+      (devInfo ? " developer=[" + devInfo + "]" : "") +
+      (storefront ? " storefront=" + storefront : "")
+    );
+    return {
+      valid: true,
+      rejected: false,
+      status: response.status,
+      storefront: storefront,
+      tokenShape: tokenShape(token),
+      developer: devInfo
+    };
+  }
+  var detail = appleFailureSummary(response.body);
+  if (!detail) detail = "HTTP " + response.status;
+  var rejected = response.status === 401 || response.status === 403;
+  infoLog(
+    "session validation failed HTTP " + response.status +
+    " token=" + tokenShape(token) +
+    (devInfo ? " developer=[" + devInfo + "]" : "") +
+    " detail=" + detail
+  );
+  return {
+    valid: false,
+    rejected: rejected,
+    status: response.status,
+    error: detail,
+    tokenShape: tokenShape(token),
+    developer: devInfo
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2505,10 +2766,17 @@ function appleHlsVariant(masterUrl) {
   return null;
 }
 
+function cleanAppleLicenseEndpoint(value) {
+  var raw = str(value).trim();
+  if (!raw) return "";
+  if (!/^https:\/\/[a-z0-9.-]+\.apple\.com\//i.test(raw)) return "";
+  return raw;
+}
+
 function applePlaybackAsset(songId) {
-  if (!songId || !mediaUserToken()) return "";
+  if (!songId || !mediaUserToken()) return null;
   try {
-    var body = ampGet(
+    var body = mediaApiGet(
       "/v1/play/assets",
       {
         "id": songId,
@@ -2516,7 +2784,7 @@ function applePlaybackAsset(songId) {
         "includeLicenseUrls": "true",
         "hlsEncryption": "CBC"
       },
-      true
+      "x-apple"
     );
     var parsed = parseJsonSafe(body);
     var assets =
@@ -2526,13 +2794,51 @@ function applePlaybackAsset(songId) {
       Array.isArray(parsed.results.assets)
         ? parsed.results.assets
         : [];
-    if (!assets.length) return "";
+    if (!assets.length) {
+      infoLog(
+        "play/assets returned no assets id=" + songId +
+        " token=" + tokenShape(mediaUserToken()) +
+        " resultKeys=" +
+        (parsed && typeof parsed === "object"
+          ? Object.keys(parsed).join(",")
+          : "invalid-json")
+      );
+      return null;
+    }
     var first = assets[0];
-    if (!first) return "";
-    return firstText(first.url);
+    if (!first) return null;
+    var url = firstText(first.url);
+    if (!url) {
+      infoLog(
+        "play/assets missing url id=" + songId +
+        " assetKeys=" + Object.keys(first).join(",")
+      );
+      return null;
+    }
+    var keyServer = firstText(
+      first.keyServerUrl,
+      first.widevineKeyServerUrl,
+      first.licenseUrl
+    );
+    var licenseEndpoint = cleanAppleLicenseEndpoint(keyServer);
+    infoLog(
+      "play/assets ok id=" + songId +
+      " assets=" + assets.length +
+      " masterHost=" + urlHostForLog(url) +
+      " keyServerHost=" + urlHostForLog(keyServer) +
+      " licenseSource=" + (licenseEndpoint ? "asset" : "default")
+    );
+    return {
+      url: url,
+      licenseEndpoint: licenseEndpoint
+    };
   } catch (error) {
-    debugLog("play/assets failed: " + errorText(error));
-    return "";
+    infoLog(
+      "play/assets failed id=" + songId +
+      " token=" + tokenShape(mediaUserToken()) +
+      " error=" + errorText(error).slice(0, 200)
+    );
+    return null;
   }
 }
 
@@ -2610,13 +2916,24 @@ function buildPreviewStream(trackId, previewUrl) {
   };
 }
 
-function buildDrmStream(trackId, masterUrl, variant, mediaToken, devToken) {
+function buildDrmStream(
+  trackId,
+  masterUrl,
+  variant,
+  mediaToken,
+  devToken,
+  licenseEndpoint
+) {
   var info = trackInfoById[str(trackId)] || {};
   var pssh = variant.pssh;
   var library = false;
+  var endpointBase =
+    cleanAppleLicenseEndpoint(licenseEndpoint) || LICENSE_ENDPOINT;
+  var licenseSeparator = endpointBase.indexOf("?") >= 0 ? "&" : "?";
   var licenseServerUrl =
-    LICENSE_ENDPOINT +
-    "?adamId=" +
+    endpointBase +
+    licenseSeparator +
+    "adamId=" +
     encodeParam(String(trackId)) +
     "&pssh=" +
     encodeParam(pssh) +
@@ -2624,6 +2941,7 @@ function buildDrmStream(trackId, masterUrl, variant, mediaToken, devToken) {
     (library ? "1" : "0");
   var keyRequestProperties = {
     "media-user-token": mediaToken || "",
+    "X-Apple-Music-User-Token": mediaToken || "",
     "Authorization": "Bearer " + devToken,
     "Origin": APPLE_HOME,
     "Referer": APPLE_HOME + "/",
@@ -2631,6 +2949,9 @@ function buildDrmStream(trackId, masterUrl, variant, mediaToken, devToken) {
     "adamId": String(trackId),
     "library": library ? "1" : "0"
   };
+  if (endpointBase !== LICENSE_ENDPOINT) {
+    keyRequestProperties["licenseEndpoint"] = endpointBase;
+  }
   return {
     success: true,
     url: masterUrl,
@@ -2683,26 +3004,43 @@ function getDownloadUrl(trackId, quality) {
   var tried = {};
   var candidates = [];
   if (mediaToken) {
-    candidates.push(function () {
-      return applePlaybackAsset(id);
+    candidates.push({
+      name: "play-assets",
+      run: function () {
+        return applePlaybackAsset(id);
+      }
     });
+  } else {
+    infoLog("stream resolving without media token id=" + id);
   }
-  candidates.push(function () {
-    var info = trackInfoById[id];
-    return info && info.hls ? info.hls : "";
+  candidates.push({
+    name: "catalog-track",
+    run: function () {
+      var info = trackInfoById[id];
+      return { url: info && info.hls ? info.hls : "" };
+    }
   });
-  candidates.push(function () {
-    return appleEnhancedHls(id, sf);
+  candidates.push({
+    name: "catalog-enhanced",
+    run: function () {
+      return { url: appleEnhancedHls(id, sf) };
+    }
   });
 
   for (var c = 0; c < candidates.length; c++) {
-    var master = "";
+    var candidate = candidates[c];
+    var result = null;
     try {
-      master = str(candidates[c]()).trim();
+      result = candidate.run();
     } catch (error) {
-      debugLog("stream candidate failed: " + errorText(error));
+      debugLog(
+        "stream candidate " + candidate.name + " failed: " + errorText(error)
+      );
       continue;
     }
+    var master = result && typeof result === "object"
+      ? str(result.url).trim()
+      : str(result).trim();
     if (!master || tried[master]) continue;
     tried[master] = true;
     var variant = null;
@@ -2720,7 +3058,22 @@ function getDownloadUrl(trackId, quality) {
       debugLog("developer token unavailable: " + errorText(error));
       continue;
     }
-    return buildDrmStream(id, master, variant, mediaToken, devToken);
+    infoLog(
+      "stream resolved id=" + id +
+      " source=" + candidate.name +
+      " masterHost=" + urlHostForLog(master) +
+      " psshLen=" + variant.pssh.length +
+      " group=" + variant.group +
+      " token=" + tokenShape(mediaToken)
+    );
+    return buildDrmStream(
+      id,
+      master,
+      variant,
+      mediaToken,
+      devToken,
+      result && typeof result === "object" ? result.licenseEndpoint : ""
+    );
   }
 
   try {
@@ -3038,6 +3391,7 @@ registerExtension({
 
   accountInfo: accountInfo,
   getAccountInfo: getAccountInfo,
+  validateSession: validateSession,
   getAuthorizationDeveloperToken: getAuthorizationDeveloperToken,
   getOwnerSessionForExport: getOwnerSessionForExport
 });
