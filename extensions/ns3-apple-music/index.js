@@ -2989,6 +2989,11 @@ function buildDrmStream(
     manifest_url: masterUrl,
     hls_url: masterUrl,
     hls_master_url: masterUrl,
+    // The chosen media playlist was already fetched to read the Widevine
+    // PSSH. Pass it (and its URL) to the native player in memory so it does
+    // not download the master and media playlists a second time.
+    hls_media_url: variant.playlistUrl || "",
+    hls_media_playlist: variant.playlistBody || "",
     format: "hls",
     mime_type: "audio/mp4",
     stream_type: "HLS",
@@ -3032,7 +3037,6 @@ function getDownloadUrl(trackId, quality) {
       error_type: "auth_required"
     };
   }
-  var sf = storefrontForTrack(id) || storefront();
   var tried = {};
   var candidates = [
     {
@@ -3052,6 +3056,10 @@ function getDownloadUrl(trackId, quality) {
   candidates.push({
     name: "catalog-enhanced",
     run: function () {
+      // Only resolve (and possibly fetch) the account storefront if the
+      // direct play/assets candidate fails; playback normally needs no
+      // storefront lookup at all.
+      var sf = storefrontForTrack(id) || storefront();
       return { url: appleEnhancedHls(id, sf) };
     }
   });
@@ -3105,15 +3113,21 @@ function getDownloadUrl(trackId, quality) {
     );
   }
 
+  var knownSf =
+    configuredStorefront() ||
+    trackStorefront(id) ||
+    (isStorefront(accountStorefront) ? accountStorefront : "") ||
+    cookieStorefront() ||
+    "us";
   infoLog(
     "full-track stream unavailable id=" + id +
-    " storefront=" + sf +
+    " storefront=" + knownSf +
     " token=" + tokenShape(mediaToken)
   );
   return {
     success: false,
     error:
-      "Apple Music full track is unavailable in storefront " + sf +
+      "Apple Music full track is unavailable in storefront " + knownSf +
       ". Preview playback is disabled.",
     error_type: "stream_error"
   };
@@ -3372,6 +3386,17 @@ function getAuthorizationDeveloperToken() {
   return resolveDeveloperToken(false).token;
 }
 
+function prewarm() {
+  if (!mediaUserToken()) return false;
+  try {
+    resolveDeveloperToken(false);
+    return true;
+  } catch (error) {
+    debugLog("prewarm failed: " + errorText(error));
+    return false;
+  }
+}
+
 function getOwnerSessionForExport() {
   var token = mediaUserToken();
   if (!token) return { success: false, error: "Connect Apple Music first" };
@@ -3421,5 +3446,6 @@ registerExtension({
   getAccountInfo: getAccountInfo,
   validateSession: validateSession,
   getAuthorizationDeveloperToken: getAuthorizationDeveloperToken,
-  getOwnerSessionForExport: getOwnerSessionForExport
+  getOwnerSessionForExport: getOwnerSessionForExport,
+  prewarm: prewarm
 });
