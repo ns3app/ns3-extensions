@@ -20,10 +20,13 @@ var API_MEDIA = "https://api.music.apple.com";
 var LICENSE_ENDPOINT =
   "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense";
 var APPLE_WEB_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 var APPLE_UNAUTHORIZED = /HTTP 40[13]\b/;
 var APPLE_TRACK_PAGE = 300;
 var CHART_CACHE_MS = 5 * 60 * 1000;
+var SEARCH_CACHE_MS = 5 * 60 * 1000;
+var CATALOG_CACHE_MS = 5 * 60 * 1000;
 var DEV_JWT_MARGIN_MS = 24 * 60 * 60 * 1000;
 
 var WIDEVINE_UUID = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
@@ -190,15 +193,22 @@ var accountActive = null;
 
 var chartCache = {};
 var lyricsCache = {};
+var lyricsMissCache = {};
 var trackInfoById = {};
 var searchCache = {};
+var trackCache = {};
 var playlistCache = {};
 var albumCache = {};
 var artistCache = {};
 
 var TRACK_INFO_MAX = 500;
 var SEARCH_CACHE_MAX = 40;
+var TRACK_CACHE_MAX = 200;
+var PLAYLIST_CACHE_MAX = 8;
+var ALBUM_CACHE_MAX = 24;
+var ARTIST_CACHE_MAX = 24;
 var LYRICS_CACHE_MAX = 120;
+var LYRICS_MISS_MS = 10 * 60 * 1000;
 
 /* -------------------------------------------------------------------------- */
 /* generic helpers                                                            */
@@ -209,6 +219,23 @@ function trimCache(map, maxEntries) {
   if (keys.length <= maxEntries) return;
   var excess = keys.length - maxEntries;
   for (var i = 0; i < excess; i++) delete map[keys[i]];
+}
+
+function cacheGet(map, key, ttlMs) {
+  var entry = map[key];
+  if (!entry) return null;
+  if (Date.now() - entry.at > ttlMs) {
+    delete map[key];
+    return null;
+  }
+  return entry.value === undefined ? null : entry.value;
+}
+
+function cachePut(map, key, value, maxEntries) {
+  if (hasOwn(map, key)) delete map[key];
+  map[key] = { at: Date.now(), value: value };
+  trimCache(map, maxEntries);
+  return value;
 }
 
 function str(value) {
@@ -624,10 +651,24 @@ function appleFailureSummary(body) {
   return parts.join(" ");
 }
 
+function withDefaultUserAgent(headers) {
+  var out = {};
+  var hasUserAgent = false;
+  if (headers && typeof headers === "object") {
+    for (var key in headers) {
+      if (!hasOwn(headers, key)) continue;
+      out[key] = headers[key];
+      if (str(key).toLowerCase() === "user-agent") hasUserAgent = true;
+    }
+  }
+  if (!hasUserAgent) out["User-Agent"] = APPLE_WEB_UA;
+  return out;
+}
+
 function curlResponse(url, headers) {
   var response;
   try {
-    response = http.get(String(url), headers || {});
+    response = http.get(String(url), withDefaultUserAgent(headers));
   } catch (error) {
     throw new Error("Apple request failed: " + errorText(error));
   }
@@ -766,6 +807,101 @@ function resolveDeveloperToken(forceRefresh) {
   };
 }
 
+function appleDeveloperTokenRejected(status, text, generic401Allowed) {
+  var lower = str(text).toLowerCase();
+  // A rejected Music User Token/media-user-token/session is not a developer
+  // token problem. Refreshing the developer token (WebPlay scrape) would only
+  // amplify Apple requests without fixing the session.
+  if (/music[- ]?user[- ]?token|media[- ]?user[- ]?token|session (has ended|is unavailable)/.test(lower)) {
+    return false;
+  }
+  var explicitTokenFailure =
+    lower.indexOf("developer token") >= 0 ||
+    lower.indexOf("invalidtoken") >= 0 ||
+    lower.indexOf("invalid token") >= 0 ||
+    lower.indexOf("token is invalid") >= 0;
+  if (status === 401) {
+    // Generic 401s on requests that also carry a Music User Token are usually
+    // session failures with an auto-scraped developer token; only refresh the
+    // configured owner token once, or when Apple explicitly flags the token.
+    return explicitTokenFailure || generic401Allowed === true;
+  }
+  if (status !== 403) return false;
+  return explicitTokenFailure;
+}
+
+function errorAppleDeveloperTokenRejected(error, generic401Allowed) {
+  var text = errorText(error);
+  var match = /HTTP (40[13])\b/.exec(text);
+  if (!match) return false;
+  return appleDeveloperTokenRejected(Number(match[1]), text, generic401Allowed);
+}
+
+function isAppleBusyError(error) {
+  var text = errorText(error);
+  return /HTTP (429|503)\b/.test(text) ||
+    /too many requests/i.test(text) ||
+    /rate[- ]?limit/i.test(text) ||
+    /service (is )?unavailable/i.test(text) ||
+    /temporarily unavailable/i.test(text);
+}
+
+function isAppleRegionRefusalError(error) {
+  var text = errorText(error);
+  return /failureType=3077\b/i.test(text) ||
+    /status=-1002\b/i.test(text) ||
+    /not available in your region/i.test(text) ||
+    /no longer available/i.test(text);
+}
+
+function isAppleSessionError(error) {
+  var text = errorText(error);
+  return /HTTP 40[13]\b/.test(text) ||
+    errorAppleDeveloperTokenRejected(error) ||
+    /not authorized/i.test(text) ||
+    /session (has ended|is unavailable)/i.test(text);
+}
+
+function shouldAbortAppleStream(error) {
+  return isAppleBusyError(error) ||
+    isAppleRegionRefusalError(error) ||
+    isAppleSessionError(error);
+}
+
+function appleStreamFailure(id, error) {
+  if (isAppleBusyError(error)) {
+    infoLog(
+      "stream busy id=" + id +
+      " error=" + errorText(error).slice(0, 200)
+    );
+    return {
+      success: false,
+      error: "Apple Music is temporarily unavailable. Please try again.",
+      error_type: "stream_error"
+    };
+  }
+  if (isAppleRegionRefusalError(error)) {
+    infoLog(
+      "stream region unavailable id=" + id +
+      " error=" + errorText(error).slice(0, 200)
+    );
+    return {
+      success: false,
+      error: "Track not available in your region",
+      error_type: "stream_error"
+    };
+  }
+  infoLog(
+    "stream session failed id=" + id +
+    " error=" + errorText(error).slice(0, 200)
+  );
+  return {
+    success: false,
+    error: "Apple Music session is unavailable.",
+    error_type: "auth_required"
+  };
+}
+
 function appleApiGet(full, headers) {
   var auth = resolveDeveloperToken(false);
 
@@ -781,7 +917,11 @@ function appleApiGet(full, headers) {
   try {
     return perform(auth.token);
   } catch (error) {
-    if (!APPLE_UNAUTHORIZED.test(errorText(error))) throw error;
+    // Refresh a rejected developer token only for real auth failures. A 401
+    // on an authenticated request with an auto-scraped token is usually a
+    // session failure, and a 403 caused by rate limiting/account/region rights
+    // must not trigger extra WebPlay scraping and request amplification.
+    if (!errorAppleDeveloperTokenRejected(error, auth.userSupplied)) throw error;
     if (auth.userSupplied) {
       // A bundled owner developer token can expire. Stop using the stale
       // configured value for this process and fall back to a fresh WebPlay
@@ -807,12 +947,14 @@ function ampGetRaw(uri, mediaTokenHeader) {
     "Referer": APPLE_HOME + "/",
     "Accept": "application/json"
   };
-  if (mediaToken) {
+  // Public catalog/search/chart requests only need the developer token.
+  // Send the shared owner's media-user-token only to endpoints that actually
+  // require account authorization (account, lyrics, play/assets), keeping
+  // Apple-visible account-linked catalog traffic minimal.
+  if (mediaToken && mediaTokenHeader) {
     headers["Cookie"] = "media-user-token=" + mediaToken;
-    if (mediaTokenHeader) {
-      headers["media-user-token"] = mediaToken;
-      headers["X-Apple-Music-User-Token"] = mediaToken;
-    }
+    headers["media-user-token"] = mediaToken;
+    headers["X-Apple-Music-User-Token"] = mediaToken;
   }
   return appleApiGet(full, headers);
 }
@@ -892,7 +1034,11 @@ function validateSession() {
     response = fetchStorefront(resolved.token);
     if (
       !response.ok &&
-      APPLE_UNAUTHORIZED.test("HTTP " + response.status)
+      appleDeveloperTokenRejected(
+        response.status,
+        response.body,
+        resolved.userSupplied
+      )
     ) {
       if (resolved.userSupplied) {
         // A bundled developer token can expire while the Music User Token is
@@ -1610,6 +1756,12 @@ function makeAlbumRef(resource, sf) {
 /* -------------------------------------------------------------------------- */
 
 function searchCatalog(storefrontCode, term, types, limit, extend) {
+  var normalizedTerm = str(term).trim().replace(/\s+/g, " ").toLowerCase();
+  var cacheKey =
+    storefrontCode + "|" + types + "|" + String(limit) + "|" +
+    (extend ? "1" : "0") + "|" + normalizedTerm;
+  var cached = cacheGet(searchCache, cacheKey, SEARCH_CACHE_MS);
+  if (cached) return cached;
   var params = {
     "term": term,
     "types": types,
@@ -1626,7 +1778,8 @@ function searchCatalog(storefrontCode, term, types, limit, extend) {
     throw new Error("Apple Music search returned invalid JSON");
   }
   var results = parsed.results;
-  return results && typeof results === "object" ? results : {};
+  var value = results && typeof results === "object" ? results : {};
+  return cachePut(searchCache, cacheKey, value, SEARCH_CACHE_MAX);
 }
 
 function sectionData(section) {
@@ -1909,6 +2062,9 @@ function getHomeFeed(forceRefresh, profile) {
     }
   } catch (error) {
     debugLog("home songs shelf failed: " + errorText(error));
+    if (shouldAbortAppleStream(error)) {
+      return { shelves: shelves, region: sf.toUpperCase(), updatedAtMs: Date.now() };
+    }
   }
 
   try {
@@ -1953,6 +2109,9 @@ function getHomeFeed(forceRefresh, profile) {
     }
   } catch (error) {
     debugLog("home albums shelf failed: " + errorText(error));
+    if (shouldAbortAppleStream(error)) {
+      return { shelves: shelves, region: sf.toUpperCase(), updatedAtMs: Date.now() };
+    }
   }
 
   return {
@@ -2030,6 +2189,7 @@ function getLanguageFeed(language, forceRefresh, profile) {
     }
   } catch (error) {
     debugLog("language feed songs failed: " + errorText(error));
+    if (shouldAbortAppleStream(error)) return { songs: songs, albums: albums };
   }
 
   try {
@@ -2044,6 +2204,7 @@ function getLanguageFeed(language, forceRefresh, profile) {
     }
   } catch (error) {
     debugLog("language feed albums failed: " + errorText(error));
+    if (shouldAbortAppleStream(error)) return { songs: songs, albums: albums };
   }
 
   return { songs: songs, albums: albums };
@@ -2099,6 +2260,7 @@ function getRecommendations(seedId, limit, exclude, profile) {
       }
     } catch (error) {
       debugLog("recommendations query failed: " + errorText(error));
+      if (shouldAbortAppleStream(error)) return out.slice(0, max);
     }
   }
 
@@ -2152,6 +2314,7 @@ function checkAvailability(isrc, trackName, artistName) {
       }
     } catch (error) {
       debugLog("availability search failed: " + errorText(error));
+      if (shouldAbortAppleStream(error)) return { available: false };
     }
   }
   return { available: false };
@@ -2182,6 +2345,9 @@ function getTrack(trackId) {
   var id = str(trackId).trim();
   if (!id) return null;
   var sf = storefrontForTrack(id) || storefront();
+  var cacheKey = sf + "|" + id;
+  var cached = cacheGet(trackCache, cacheKey, CATALOG_CACHE_MS);
+  if (cached) return cached;
   try {
     var body = ampGet(
       "/v1/catalog/" + sf + "/songs/" + encodeURIComponent(id),
@@ -2194,7 +2360,9 @@ function getTrack(trackId) {
     var resources = parseResourceResponse(body);
     if (resources.length) {
       var track = makeTrackFromResource(resources[0], sf);
-      if (track) return track;
+      if (track) {
+        return cachePut(trackCache, cacheKey, track, TRACK_CACHE_MAX);
+      }
     }
   } catch (error) {
     debugLog("getTrack failed: " + errorText(error));
@@ -2209,6 +2377,9 @@ function getPlaylist(playlistId) {
   var id = str(playlistId).trim();
   if (!id) return null;
   var sf = storefront();
+  var cacheKey = sf + "|" + id;
+  var cached = cacheGet(playlistCache, cacheKey, CATALOG_CACHE_MS);
+  if (cached) return cached;
   var body = ampGet(
     "/v1/catalog/" + sf + "/playlists/" + encodeURIComponent(id),
     {
@@ -2242,6 +2413,7 @@ function getPlaylist(playlistId) {
         );
         page = parseResourceListResponse(pageBody);
       } catch (error) {
+        if (shouldAbortAppleStream(error)) throw error;
         debugLog("playlist page failed: " + errorText(error));
         break;
       }
@@ -2252,13 +2424,21 @@ function getPlaylist(playlistId) {
       if (page.length < APPLE_TRACK_PAGE) break;
     }
   }
-  return makePlaylistCollection(resource, allTracks, sf);
+  return cachePut(
+    playlistCache,
+    cacheKey,
+    makePlaylistCollection(resource, allTracks, sf),
+    PLAYLIST_CACHE_MAX
+  );
 }
 
 function getAlbum(albumId) {
   var id = str(albumId).trim();
   if (!id) return null;
   var sf = storefront();
+  var cacheKey = sf + "|" + id;
+  var cached = cacheGet(albumCache, cacheKey, CATALOG_CACHE_MS);
+  if (cached) return cached;
   var body = ampGet(
     "/v1/catalog/" + sf + "/albums/" + encodeURIComponent(id),
     {
@@ -2273,13 +2453,21 @@ function getAlbum(albumId) {
     throw new Error("apple album not found: " + id);
   }
   var tracks = getRelationshipData(resource, "tracks");
-  return makeAlbumCollection(resource, tracks, sf);
+  return cachePut(
+    albumCache,
+    cacheKey,
+    makeAlbumCollection(resource, tracks, sf),
+    ALBUM_CACHE_MAX
+  );
 }
 
 function getArtist(artistId) {
   var id = str(artistId).trim();
   if (!id) return null;
   var sf = storefront();
+  var cacheKey = sf + "|" + id;
+  var cached = cacheGet(artistCache, cacheKey, CATALOG_CACHE_MS);
+  if (cached) return cached;
   var body = ampGet(
     "/v1/catalog/" + sf + "/artists/" + encodeURIComponent(id),
     {
@@ -2293,7 +2481,7 @@ function getArtist(artistId) {
   var resources = parseResourceResponse(body);
   var resource = resources.length ? resources[0] : null;
   if (!resource) {
-    return {
+    return cachePut(artistCache, cacheKey, {
       id: id,
       name: "",
       image_url: "",
@@ -2301,7 +2489,7 @@ function getArtist(artistId) {
       top_songs: [],
       albums: [],
       source: EXT_SOURCE
-    };
+    }, ARTIST_CACHE_MAX);
   }
   var attr = resourceAttributes(resource);
   var name = nameOfAttr(attr);
@@ -2314,6 +2502,7 @@ function getArtist(artistId) {
       var albumResults = searchCatalog(sf, name, "albums", 20, true);
       albumResources = sectionData(albumResults.albums);
     } catch (error) {
+      if (shouldAbortAppleStream(error)) throw error;
       debugLog("artist albums fallback failed: " + errorText(error));
     }
   }
@@ -2322,6 +2511,7 @@ function getArtist(artistId) {
       var songResults = searchCatalog(sf, name, "songs", 15, true);
       songResources = sectionData(songResults.songs);
     } catch (error) {
+      if (shouldAbortAppleStream(error)) throw error;
       debugLog("artist songs fallback failed: " + errorText(error));
     }
   }
@@ -2332,7 +2522,7 @@ function getArtist(artistId) {
     var album = makeAlbumRef(albumResources[i], sf);
     if (album) albums.push(album);
   }
-  return {
+  return cachePut(artistCache, cacheKey, {
     id: id,
     name: name,
     image_url: image,
@@ -2340,7 +2530,7 @@ function getArtist(artistId) {
     top_songs: topSongs,
     albums: albums,
     source: EXT_SOURCE
-  };
+  }, ARTIST_CACHE_MAX);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2496,6 +2686,15 @@ function appleNativeLyrics(trackId, sf) {
         true
       );
     } catch (error) {
+      // A missing lyrics endpoint (404) may fall through to the alternate
+      // endpoint; any auth/busy/region/5xx failure aborts immediately so Apple
+      // traffic is not multiplied and transient failures are not cached.
+      if (
+        shouldAbortAppleStream(error) ||
+        !/HTTP 404\b/.test(errorText(error))
+      ) {
+        throw error;
+      }
       debugLog("native lyrics " + endpoint + " failed: " + errorText(error));
       continue;
     }
@@ -2515,12 +2714,19 @@ function getLyrics(trackId) {
   if (!id) return { success: false, lyrics: "", source: "Apple Music" };
   var cached = lyricsCache[id];
   if (cached) return cached;
+  if (cacheGet(lyricsMissCache, id, LYRICS_MISS_MS)) {
+    return { success: false, lyrics: "", source: "Apple Music" };
+  }
 
   var sf = storefrontForTrack(id) || storefront();
   var nativeLyrics = "";
+  var hadError = false;
   try {
     nativeLyrics = appleNativeLyrics(id, sf);
   } catch (error) {
+    // appleNativeLyrics only throws for non-404 failures; 404s fall through
+    // to the alternate endpoint and end as a genuine no-lyrics miss.
+    hadError = true;
     debugLog("native lyrics failed: " + errorText(error));
   }
   if (nativeLyrics && nativeLyrics.trim()) {
@@ -2530,6 +2736,7 @@ function getLyrics(trackId) {
       source: "Apple Music"
     };
     lyricsCache[id] = nativeResult;
+    delete lyricsMissCache[id];
     trimCache(lyricsCache, LYRICS_CACHE_MAX);
     return nativeResult;
   }
@@ -2544,6 +2751,7 @@ function getLyrics(trackId) {
           "Accept": "application/json, text/plain, */*"
         });
       } catch (error) {
+        hadError = true;
         debugLog("lyrics source " + source.name + " failed: " + errorText(error));
         continue;
       }
@@ -2562,10 +2770,16 @@ function getLyrics(trackId) {
           source: "Apple Music (" + source.name + ")"
         };
         lyricsCache[id] = result;
+        delete lyricsMissCache[id];
         trimCache(lyricsCache, LYRICS_CACHE_MAX);
         return result;
       }
     }
+  }
+  // Cache only a genuine "no lyrics found" miss. Apple busy/auth errors and
+  // transient source failures must not become a hidden client-side cooldown.
+  if (!hadError) {
+    cachePut(lyricsMissCache, id, true, LYRICS_CACHE_MAX);
   }
   return { success: false, lyrics: "", source: "Apple Music" };
 }
@@ -2831,6 +3045,7 @@ function appleHlsVariant(masterUrl) {
     try {
       media = curlGet(playlistUrl, { "User-Agent": APPLE_WEB_UA });
     } catch (error) {
+      if (shouldAbortAppleStream(error)) throw error;
       debugLog("media playlist failed: " + errorText(error));
       continue;
     }
@@ -2915,6 +3130,7 @@ function applePlaybackAsset(songId) {
       licenseEndpoint: licenseEndpoint
     };
   } catch (error) {
+    if (shouldAbortAppleStream(error)) throw error;
     infoLog(
       "play/assets failed id=" + songId +
       " token=" + tokenShape(mediaUserToken()) +
@@ -2936,6 +3152,7 @@ function appleEnhancedHls(songId, sf) {
     rememberTrackResource(resources[0], sf);
     return hlsFromAttr(resourceAttributes(resources[0]));
   } catch (error) {
+    if (shouldAbortAppleStream(error)) throw error;
     debugLog("enhancedHls lookup failed: " + errorText(error));
     return "";
   }
@@ -3070,6 +3287,7 @@ function getDownloadUrl(trackId, quality) {
     try {
       result = candidate.run();
     } catch (error) {
+      if (shouldAbortAppleStream(error)) return appleStreamFailure(id, error);
       debugLog(
         "stream candidate " + candidate.name + " failed: " + errorText(error)
       );
@@ -3084,6 +3302,7 @@ function getDownloadUrl(trackId, quality) {
     try {
       variant = appleHlsVariant(master);
     } catch (error) {
+      if (shouldAbortAppleStream(error)) return appleStreamFailure(id, error);
       debugLog("HLS master failed: " + errorText(error));
       continue;
     }
@@ -3092,8 +3311,13 @@ function getDownloadUrl(trackId, quality) {
     try {
       devToken = resolveDeveloperToken(false).token;
     } catch (error) {
+      if (shouldAbortAppleStream(error)) return appleStreamFailure(id, error);
       debugLog("developer token unavailable: " + errorText(error));
-      continue;
+      return {
+        success: false,
+        error: "Apple Music developer token is unavailable.",
+        error_type: "stream_error"
+      };
     }
     infoLog(
       "stream resolved id=" + id +
@@ -3345,6 +3569,15 @@ function initialize(config) {
     accountResult = null;
     accountStorefront = "";
     accountActive = null;
+    chartCache = {};
+    lyricsCache = {};
+    lyricsMissCache = {};
+    trackInfoById = {};
+    searchCache = {};
+    trackCache = {};
+    playlistCache = {};
+    albumCache = {};
+    artistCache = {};
   }
   initializedToken = currentToken;
   debugLog("initialized");
@@ -3354,7 +3587,9 @@ function initialize(config) {
 function cleanup() {
   searchCache = {};
   lyricsCache = {};
+  lyricsMissCache = {};
   trackInfoById = {};
+  trackCache = {};
   playlistCache = {};
   albumCache = {};
   artistCache = {};
@@ -3364,8 +3599,10 @@ function cleanup() {
 function clearCache() {
   chartCache = {};
   lyricsCache = {};
+  lyricsMissCache = {};
   trackInfoById = {};
   searchCache = {};
+  trackCache = {};
   playlistCache = {};
   albumCache = {};
   artistCache = {};
@@ -3388,6 +3625,13 @@ function getAuthorizationDeveloperToken() {
 
 function prewarm() {
   if (!mediaUserToken()) return false;
+  // Only warm when a developer token is configured (e.g. bundled in a shared
+  // owner build). Without one, defer WebPlay scraping until actual playback
+  // so opening the app does not send a burst of Apple web/catalog requests.
+  if (!userDeveloperToken()) {
+    debugLog("prewarm skipped: no configured developer token");
+    return false;
+  }
   try {
     resolveDeveloperToken(false);
     return true;

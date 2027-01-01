@@ -17,7 +17,7 @@ https://raw.githubusercontent.com/ns3app/ns3-extensions/main/registry.json
 | --- | --- | --- | --- |
 | `ns3-stream` | ns3 Stream | `1.3.2` | Metadata, Downloads |
 | `ns3-amazon-music` | ns3 Amazon Music | `1.0.0` | Metadata, Downloads |
-| `ns3-apple-music` | ns3 Apple Music | `1.0.0` | Metadata, Downloads, Lyrics |
+| `ns3-apple-music` | ns3 Apple Music | `1.1.4` | Metadata, Downloads, Lyrics |
 
 ## Updating or Adding an Extension
 
