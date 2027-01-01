@@ -107,6 +107,8 @@ def main() -> int:
         min_app = manifest.get("minAppVersion")
         if isinstance(min_app, str) and min_app.strip():
             entry["minAppVersion"] = min_app.strip()
+        if manifest.get("autoInstall") is False:
+            entry["autoInstall"] = False
 
         entries.append(entry)
         print(f"Packed {pkg_filename} v{version} ({len(pkg_bytes)} bytes, sha256={digest[:12]}...)")
